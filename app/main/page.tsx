@@ -564,62 +564,296 @@ const generateExportTSV = (record: SurveyData) => {
 
 
 
-  // CHATGPT section
-  const handleChatPrompt = async (prompt: string) => {
-    setIsLoading(true)
 
-    // Add user message
-    const userMessage: ChatMessage = {
-      id: Date.now().toString(),
-      type: "user",
-      content: prompt,
+
+
+
+
+
+const handleChatPrompt = async (prompt: string, source?: string) => {
+  setIsLoading(true);
+
+  // add the user's message to your chat UI
+  const userMessage: ChatMessage = {
+    id: Date.now().toString(),
+    type: "user",
+    //content: prompt,
+    content: source,
+    timestamp: new Date(),
+  };
+  setChatMessages((prev) => [...prev, userMessage]);
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        messages: [
+          { role: "system", content: "You are a CRM assistant." },
+          { role: "user", content: prompt },
+        ],
+      }),
+    });
+
+    const json = await res.json();
+    if (!res.ok) throw new Error(json.error || "Chat request failed");
+
+    const assistantMessage: ChatMessage = {
+      id: (Date.now() + 1).toString(),
+      type: "assistant",
+      content: json.reply ?? "No reply",
       timestamp: new Date(),
-    }
-    setChatMessages((prev) => [...prev, userMessage])
-
-    // Simulate AI response based on survey data
-    setTimeout(() => {
-      let response = ""
-
-      if (prompt.includes("summarise insights")) {
-        const dataToAnalyze =
-          selectedClientForAnalysis !== "All Clients"
-            ? surveyData.filter((d) => d.clientName === selectedClientForAnalysis)
-            : surveyData
-
-        if (dataToAnalyze.length === 0) {
-          response =
-            selectedClientForAnalysis !== "All Clients"
-              ? `No survey data available for ${selectedClientForAnalysis}. Please collect some information for this client first.`
-              : "No survey data available yet. Please collect some client information first."
-        } else {
-          const totalClients = dataToAnalyze.length
-          const uniqueStaff = new Set(dataToAnalyze.map((d) => d.staffName)).size
-          const commonInterests = dataToAnalyze.map((d) => d.interests.toLowerCase()).join(", ")
-
-          const analysisScope =
-            selectedClientForAnalysis !== "All Clients" ? `for ${selectedClientForAnalysis}` : "across all clients"
-          response = `**Survey Insights Summary ${analysisScope}:**\n\n• Total records: ${totalClients}\n• Staff members involved: ${uniqueStaff}\n• Key interests: ${commonInterests.split(", ").slice(0, 5).join(", ")}\n\nRecommendation: Focus on the most frequently mentioned interests for targeted engagement strategies.`
-        }
-      } else if (prompt.includes("client trends")) {
-        const analysisScope = selectedClientForAnalysis !== "All Clients" ? `for ${selectedClientForAnalysis}` : ""
-        response = `Based on recent survey data ${analysisScope}, clients are showing increased interest in digital solutions and personalized services. Consider developing offerings in these areas.`
-      } else if (prompt.includes("Topics of Interest")) {
-        const analysisScope = selectedClientForAnalysis !== "All Clients" ? `for ${selectedClientForAnalysis}` : ""
-        response = `Interest analysis ${analysisScope} shows positive engagement patterns. Regular client interaction surveys help maintain high service quality standards.`
-      }
-
-      const assistantMessage: ChatMessage = {
-        id: (Date.now() + 1).toString(),
-        type: "assistant",
-        content: response,
-        timestamp: new Date(),
-      }
-
-      setChatMessages((prev) => [...prev, assistantMessage])
-      setIsLoading(false)
-    }, 1500)
+    };
+    setChatMessages((prev) => [...prev, assistantMessage]);
+  } catch (e: any) {
+    console.error(e);
+    const assistantMessage: ChatMessage = {
+      id: (Date.now() + 1).toString(),
+      type: "assistant",
+      content: `Error: ${e.message}`,
+      timestamp: new Date(),
+    };
+    setChatMessages((prev) => [...prev, assistantMessage]);
+  } finally {
+    setIsLoading(false);
   }
+};
+
+
+
+
+
+
+// utils/buildPrompt.ts
+type BuildOpts = {
+  client: string;                         // "All Clients" or a specific clientName
+  surveyData: SurveyData[];
+  maxChars?: number;                      // safety: cap the size to avoid token overflows
+};
+
+const clean = (s: string | undefined | null) =>
+  (s ?? "").replace(/\s+/g, " ").trim();
+
+function buildPromptForCRM({ client, surveyData, maxChars = 8000 }: BuildOpts) {
+  const records =
+    client && client !== "All Clients"
+      ? surveyData.filter(r => r.clientName === client)
+      : surveyData;
+
+  // Sort newest first (if you store real timestamps, adapt this accordingly)
+  const sorted = [...records].sort((a, b) =>
+    (b.timestamp?.valueOf?.() ?? 0) - (a.timestamp?.valueOf?.() ?? 0)
+  );
+
+  // Limit how many we include to keep prompt small (tune as needed)
+  const take = sorted.slice(0, 25);
+
+  const lines: string[] = [];
+  lines.push(`# CONTEXT`);
+  lines.push(`Company: CBRE`);
+  lines.push(`Audience: CRM Manager`);
+  lines.push(`Analysis Scope: ${client === "All Clients" ? "All clients" : `Client = ${client}`}`);
+  lines.push("");
+
+  lines.push(`# RECORDS (latest first)`);
+  for (const r of take) {
+    lines.push([
+      `- Client: ${clean(r.clientName)}`,
+      `Session: ${r.sessionNumber ?? 1}`,
+      `Staff: ${clean(r.staffName)}`,
+      `Date: ${clean(r.meetingDate) || r.timestamp?.toLocaleDateString?.("en-GB") || ""}`,
+      `Interests: ${clean(r.interests)}`,
+      `General: ${clean(r.generalNotes)}`,
+      `Important: ${clean(r.importantNotes)}`
+    ].join(" | "));
+  }
+
+  let body = lines.join("\n");
+
+  // Truncate defensively
+  if (body.length > maxChars) {
+    body = body.slice(0, maxChars) + "\n... [TRUNCATED]";
+  }
+
+  const instructions = `
+# INSTRUCTIONS
+You are a CRM insights assistant. Read the records and produce:
+1) Executive Summary (3–5 bullets)
+2) Key Interests (top themes, deduplicated)
+3) Risks / Concerns (if any)
+4) Recommended Next Actions (concrete, prioritized)
+5) Opportunity Signals (upsell/cross-sell)
+6) Timeline/Follow-ups (if dates are present)
+
+Constraints:
+- Be concise and actionable.
+- If scope is a single client, tailor to that one; if "All clients", aggregate themes and outliers.
+- Use markdown bullets. Avoid repeating the raw notes verbatim; synthesize.
+`;
+
+  // Final prompt text
+  const prompt =
+`${instructions}
+
+${body}
+`;
+
+  return prompt;
+}
+
+
+
+
+
+
+
+
+
+function buildPromptForCRM2({ client, surveyData, maxChars = 8000 }: BuildOpts) {
+  const records =
+    client && client !== "All Clients"
+      ? surveyData.filter(r => r.clientName === client)
+      : surveyData;
+
+  // Sort newest first (if you store real timestamps, adapt this accordingly)
+  const sorted = [...records].sort((a, b) =>
+    (b.timestamp?.valueOf?.() ?? 0) - (a.timestamp?.valueOf?.() ?? 0)
+  );
+
+  // Limit how many we include to keep prompt small (tune as needed)
+  const take = sorted.slice(0, 25);
+
+  const lines: string[] = [];
+  lines.push(`# CONTEXT`);
+  lines.push(`Company: CBRE`);
+  lines.push(`Audience: CRM Manager`);
+  lines.push(`Analysis Scope: ${client === "All Clients" ? "All clients" : `Client = ${client}`}`);
+  lines.push("");
+
+  lines.push(`# RECORDS (latest first)`);
+  for (const r of take) {
+    lines.push([
+      `- Client: ${clean(r.clientName)}`,
+      `Session: ${r.sessionNumber ?? 1}`,
+      `Staff: ${clean(r.staffName)}`,
+      `Date: ${clean(r.meetingDate) || r.timestamp?.toLocaleDateString?.("en-GB") || ""}`,
+      `Interests: ${clean(r.interests)}`,
+      `General: ${clean(r.generalNotes)}`,
+      `Important: ${clean(r.importantNotes)}`
+    ].join(" | "));
+  }
+
+  let body = lines.join("\n");
+
+  // Truncate defensively
+  if (body.length > maxChars) {
+    body = body.slice(0, maxChars) + "\n... [TRUNCATED]";
+  }
+
+  const instructions = `
+# INSTRUCTIONS
+You are a CRM insights assistant. Read the records and produce:
+A good summary of client trends, general info about the company, and its growth.
+
+Constraints:
+- Be concise and actionable.
+- If scope is a single client, tailor to that one; if "All clients", aggregate themes and outliers.
+- Use markdown bullets. Avoid repeating the raw notes verbatim; synthesize.
+`;
+
+  // Final prompt text
+  const prompt =
+`${instructions}
+
+${body}
+`;
+
+  return prompt;
+}
+
+
+
+
+
+
+
+function buildPromptForCRM3({ client, surveyData, maxChars = 8000 }: BuildOpts) {
+  const records =
+    client && client !== "All Clients"
+      ? surveyData.filter(r => r.clientName === client)
+      : surveyData;
+
+  // Sort newest first (if you store real timestamps, adapt this accordingly)
+  const sorted = [...records].sort((a, b) =>
+    (b.timestamp?.valueOf?.() ?? 0) - (a.timestamp?.valueOf?.() ?? 0)
+  );
+
+  // Limit how many we include to keep prompt small (tune as needed)
+  const take = sorted.slice(0, 25);
+
+  const lines: string[] = [];
+  lines.push(`# CONTEXT`);
+  lines.push(`Company: CBRE`);
+  lines.push(`Audience: CRM Manager`);
+  lines.push(`Analysis Scope: ${client === "All Clients" ? "All clients" : `Client = ${client}`}`);
+  lines.push("");
+
+  lines.push(`# RECORDS (latest first)`);
+  for (const r of take) {
+    lines.push([
+      `- Client: ${clean(r.clientName)}`,
+      `Session: ${r.sessionNumber ?? 1}`,
+      `Staff: ${clean(r.staffName)}`,
+      `Date: ${clean(r.meetingDate) || r.timestamp?.toLocaleDateString?.("en-GB") || ""}`,
+      `Interests: ${clean(r.interests)}`,
+      `General: ${clean(r.generalNotes)}`,
+      `Important: ${clean(r.importantNotes)}`
+    ].join(" | "));
+  }
+
+  let body = lines.join("\n");
+
+  // Truncate defensively
+  if (body.length > maxChars) {
+    body = body.slice(0, maxChars) + "\n... [TRUNCATED]";
+  }
+
+  const instructions = `
+# INSTRUCTIONS
+You are a CRM insights assistant. Read the records and produce:
+Provide a summary of what you think are the clients topics of interests. 
+
+Constraints:
+- Be concise and actionable.
+- If scope is a single client, tailor to that one; if "All clients", aggregate themes and outliers.
+- Use markdown bullets. Avoid repeating the raw notes verbatim; synthesize.
+`;
+
+  // Final prompt text
+  const prompt =
+`${instructions}
+
+${body}
+`;
+
+  return prompt;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
   const uniqueClients = Array.from(new Set(surveyData.map((d) => d.clientName)))
 
@@ -909,10 +1143,7 @@ const generateExportTSV = (record: SurveyData) => {
                     </div>
 
                     <Tabs defaultValue="general" className="w-full">
-                      <TabsList className="grid w-full grid-cols-2">
-                        <TabsTrigger value="general">General</TabsTrigger>
-                        <TabsTrigger value="important">Important</TabsTrigger>
-                      </TabsList>
+                    
 
                       <TabsContent value="general" className="space-y-2">
                         <Label htmlFor="general-notes">General Details</Label>
@@ -926,54 +1157,25 @@ const generateExportTSV = (record: SurveyData) => {
                         />
                       </TabsContent>
 
-                      <TabsContent value="important" className="space-y-2">
-                        <div className="flex items-center justify-between">
-                          <Label htmlFor="important-notes">Important Details</Label>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setShowImportantDescription(!showImportantDescription)}
-                            className="h-6 px-2 text-xs text-slate-500 hover:text-slate-700"
-                          >
-                            {showImportantDescription ? (
-                              <>
-                                <ChevronUp className="w-3 h-3 mr-1" />
-                                Hide
-                              </>
-                            ) : (
-                              <>
-                                <ChevronDown className="w-3 h-3 mr-1" />
-                                Show more
-                              </>
-                            )}
-                          </Button>
-                        </div>
 
-                        {showImportantDescription && (
-                          <div className="p-3 bg-slate-50 rounded-lg border text-xs text-slate-600 leading-relaxed">
-                            <p className="mb-2 font-medium text-slate-700">Examples of important details to capture:</p>
-                            <ul className="space-y-1 list-disc list-inside">
-                              <li>#15 Service delivery expectations</li>
-                              <li>#25 Client's pain point</li>
-                              <li>#29 Preventative & predictive maintenance practices</li>
-                              <li>#30 Recent projects carried out at site</li>
-                              <li>#36 Roles & responsibilities of Workplace Coordinators (if any)</li>
-                              <li>#37 Employee community engagement & employee engagement at site - is it in scope?</li>
-                              <li>#43 What 'experience' technology is present (if any)?</li>
-                            </ul>
-                          </div>
-                        )}
 
+         <TabsContent value="general" className="space-y-2">
+                        <Label htmlFor="general-notes">Important Details</Label>
                         <Textarea
-                          id="important-notes"
+                          id="general-notes"
                           value={importantNotes}
                           onChange={(e) => setImportantNotes(e.target.value)}
-                          placeholder="Record in this format: #15 weekly maintenance; ..."
+                          placeholder="Enter important details... "
                           rows={4}
                           className="resize-none"
                         />
                       </TabsContent>
+
+
+
+
+
+
                     </Tabs>
                   </div>
 
@@ -989,6 +1191,11 @@ const generateExportTSV = (record: SurveyData) => {
                     />
                   </div>
 
+
+
+
+
+{/*
                   <div className="space-y-3 p-4 bg-slate-50 rounded-lg border">
                     <Label className="text-sm font-medium text-slate-700">AI Summary</Label>
                     <div className="space-y-3">
@@ -1019,7 +1226,7 @@ const generateExportTSV = (record: SurveyData) => {
                             </>
                           )}
                         </Button>
-                      </div>
+                      </div>  
 
                       {uploadedFile && (
                         <div className="flex items-center gap-2 text-sm text-slate-600">
@@ -1046,6 +1253,10 @@ const generateExportTSV = (record: SurveyData) => {
                       </p>
                     </div>
                   </div>
+
+
+
+*/}
 
                   <Button type="submit" className="w-full">
                     <Plus className="w-4 h-4 mr-2" />
@@ -1182,6 +1393,9 @@ const generateExportTSV = (record: SurveyData) => {
             </Card>
           </div>
 
+
+
+
           {/* AI Chatbot Section */}
           <div className="space-y-6">
             <Card className="h-fit">
@@ -1214,36 +1428,45 @@ const generateExportTSV = (record: SurveyData) => {
                 <div className="space-y-3 mb-6">
                   <h4 className="text-sm font-medium text-slate-700">Quick Insights</h4>
                   <div className="flex flex-wrap gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleChatPrompt("summarise insights")}
-                      disabled={isLoading}
-                      className="text-xs"
-                    >
-                      <Sparkles className="w-3 h-3 mr-1" />
-                      Summarise Insights
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleChatPrompt("client trends")}
-                      disabled={isLoading}
-                      className="text-xs"
-                    >
-                      <BarChart3 className="w-3 h-3 mr-1" />
-                      Client Trends
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleChatPrompt("Topics of Interest")}
-                      disabled={isLoading}
-                      className="text-xs"
-                    >
-                      <Users className="w-3 h-3 mr-1" />
-                      Topics of Interest
-                    </Button>
+               <Button
+  variant="outline"
+  size="sm"
+  onClick={() => {
+    const prompt = buildPromptForCRM({
+      client: selectedClientForAnalysis,    // "All Clients" or a specific name
+      surveyData
+    });
+    handleChatPrompt(prompt, "Summarise Insights");
+  }}
+>
+  Summarise Insights
+</Button>
+                  <Button
+  variant="outline"
+  size="sm"
+  onClick={() => {
+    const prompt = buildPromptForCRM2({
+      client: selectedClientForAnalysis,    // "All Clients" or a specific name
+      surveyData
+    });
+    handleChatPrompt(prompt, "Client Trends");
+  }}
+>
+  Client Trends
+</Button>
+                                     <Button
+  variant="outline"
+  size="sm"
+  onClick={() => {
+    const prompt = buildPromptForCRM3({
+      client: selectedClientForAnalysis,    // "All Clients" or a specific name
+      surveyData
+    });
+    handleChatPrompt(prompt, "Topics of Interest");
+  }}
+>
+Topics of Interest
+</Button>
                   </div>
                 </div>
 
@@ -1452,39 +1675,8 @@ const generateExportTSV = (record: SurveyData) => {
               />
             </div>
 
-            <div className="space-y-3">
-              <h3 className="text-sm font-medium text-slate-700">Meeting Notes</h3>
-              <Tabs defaultValue="general" className="w-full">
-                <TabsList className="grid w-full grid-cols-2">
-                  <TabsTrigger value="general">General</TabsTrigger>
-                  <TabsTrigger value="important">Important</TabsTrigger>
-                </TabsList>
 
-                <TabsContent value="general" className="space-y-2">
-                  <Label htmlFor="edit-general-notes">General Details</Label>
-                  <Textarea
-                    id="edit-general-notes"
-                    value={editGeneralNotes}
-                    onChange={(e) => setEditGeneralNotes(e.target.value)}
-                    placeholder="Enter general meeting notes, discussion points, and observations..."
-                    rows={3}
-                    className="resize-none"
-                  />
-                </TabsContent>
 
-                <TabsContent value="important" className="space-y-2">
-                  <Label htmlFor="edit-important-notes">Important Details</Label>
-                  <Textarea
-                    id="edit-important-notes"
-                    value={editImportantNotes}
-                    onChange={(e) => setEditImportantNotes(e.target.value)}
-                    placeholder="Enter critical decisions, action items, and key takeaways..."
-                    rows={3}
-                    className="resize-none"
-                  />
-                </TabsContent>
-              </Tabs>
-            </div>
 
             <div className="space-y-2">
               <Label htmlFor="edit-interests">Client Interests</Label>
